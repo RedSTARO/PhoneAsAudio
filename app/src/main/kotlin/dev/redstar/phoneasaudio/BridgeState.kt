@@ -19,6 +19,12 @@ data class BridgeState(
     val microphone: Boolean = true,
     val outputDevice: String? = null,
     val quality: AudioQuality = AudioQuality.Default,
+    val tuning: AudioTuning = AudioTuning.Default,
+    val playbackInfo: String? = null,
+    val recordInfo: String? = null,
+    val transportNotice: String? = null,
+    val calibration: CalibrationStatus? = null,
+    val previousPlayback: PlaybackSettings? = null,
     val volume: Int = 75,
     val muted: Boolean = false,
     val micLive: Boolean = false,
@@ -34,13 +40,69 @@ data class BridgeState(
     }
 
     val mayRecord get() = phase == Phase.CONNECTED && microphone && !muted
-    val canStart get() = phase == Phase.IDLE && (speaker || microphone) && check != Check.RECOVERY
-    val canChangeQuality get() = phase == Phase.IDLE && check != Check.RECOVERY
+    val canStart get() = canChangeQuality && (speaker || microphone) && tuning.error(quality) == null
+    val calibrating get() = calibration?.running == true
+    val canChangeQuality get() = phase == Phase.IDLE && check != Check.RECOVERY && !calibrating
+    val canCalibrate get() = speaker && !calibrating && check != Check.RECOVERY && tuning.error(quality) == null &&
+        (phase == Phase.IDLE || (phase == Phase.CONNECTED && playbackInfo != null))
+    val canUndoCalibration get() = previousPlayback != null && !calibrating && check != Check.RECOVERY &&
+        (phase == Phase.IDLE || phase == Phase.CONNECTED && speaker)
     val suggestDefaultQuality get() = canChangeQuality && quality != AudioQuality.Default &&
         error in setOf("QUALITY", "FORMAT", "USB_SPEED", "BIND", "PLAYBACK", "CAPTURE", "TRACK", "RECORD", "NO_HOST")
 
-    fun withQuality(value: AudioQuality): BridgeState =
-        if (canChangeQuality && value != quality) copy(quality = value, error = null, note = null) else this
+    fun withQuality(value: AudioQuality, settings: AudioTuning = tuning): BridgeState =
+        if (canChangeQuality && (value != quality || settings != tuning) && settings.error(value) == null)
+            copy(quality = value, tuning = settings, error = null, note = null,
+                calibration = null, previousPlayback = null) else this
+
+    internal fun interruptCalibration(reason: String): BridgeState = if (calibrating)
+        copy(calibration = calibration?.interrupted(reason)) else this
+
+    internal fun completeCalibration(token: Long, next: PlaybackSettings, report: CalibrationStatus): BridgeState {
+        val current = calibration ?: return this
+        if (!current.running || current.token != token || current.cancelling || report.running || !report.success ||
+            !speaker || check == Check.RECOVERY || current.local != report.local ||
+            phase != (if (current.local) Phase.IDLE else Phase.CONNECTED)) return this
+        val settings = next.applyTo(tuning)
+        if (settings.error(quality) != null) return this
+        return copy(tuning = settings, calibration = report, playbackInfo = null,
+            previousPlayback = if (tuning == settings) previousPlayback else PlaybackSettings(tuning))
+    }
+
+    internal fun undoCalibration(): BridgeState {
+        val settings = previousPlayback?.applyTo(tuning) ?: return this
+        if (!canUndoCalibration || settings.error(quality) != null) return this
+        return copy(tuning = settings, previousPlayback = null, playbackInfo = null,
+            calibration = CalibrationStatus(false, phase == Phase.IDLE, "已撤销校准",
+                "已恢复起播 ${settings.prebufferMs} ms、播放缓冲 ${settings.playbackMs} ms 和原低延迟请求。"))
+    }
+
+    fun withPlaybackInfo(value: String?): BridgeState =
+        if (phase == Phase.CONNECTED && speaker && playbackInfo != value) copy(playbackInfo = value) else this
+
+    /** Show only known diagnostics from the bundled helper, not arbitrary su output. */
+    fun withTransportNotice(line: String): BridgeState {
+        if (phase != Phase.STARTING && !phase.running) return this
+        val message = when {
+            line.startsWith("UAC2: requested req_number=") -> {
+                val actual = line.substringAfter(", using ", "").toIntOrNull() ?: return this
+                "内核采用了 $actual 个 USB 请求，未更改保存值。"
+            }
+            line.startsWith("UAC2: req_number unavailable") -> "内核未提供 USB 请求数设置，使用内核默认值。"
+            line.startsWith("UAC2: cannot verify req_number") -> "内核未返回实际 USB 请求数。"
+            line.startsWith("UAC2 feedback unavailable:") -> "当前内核不支持时钟微调，已在本次连接中停用。"
+            line.startsWith("/dev/snd/pcmC") && line.contains("; using period=") -> {
+                val geometry = line.substringAfter("; using period=").substringBefore(" (")
+                val frames = geometry.substringBefore(" x ").toIntOrNull() ?: return this
+                val count = geometry.substringAfter(" x ", "").toIntOrNull() ?: return this
+                val poll = line.substringAfterLast("poll=").substringBefore(" ms").toIntOrNull() ?: return this
+                val direction = if ("D0c:" in line) "电脑到手机" else "手机到电脑"
+                "内核已调整${direction}的缓冲：每周期 $frames 帧，共 $count 个周期，轮询 $poll ms。"
+            }
+            else -> return this
+        }
+        return copy(transportNotice = message)
+    }
 
     fun withOutputDevice(label: String?): BridgeState =
         if (phase == Phase.CONNECTED && speaker && outputDevice != label) copy(outputDevice = label) else this
@@ -54,9 +116,12 @@ data class BridgeState(
             "CLEAN" -> copy(note = "没有需要恢复的声卡配置，未更改 USB 模式。")
             "PENDING" -> copy(check = Check.RECOVERY, note = "上次的 USB 配置尚未恢复，请先恢复 USB。")
             "UP" -> copy(phase = Phase.CONNECTED, check = Check.DETECTED)
-            "WAIT" -> copy(phase = Phase.WAITING, check = Check.DETECTED, micLive = false, outputDevice = null)
-            "SLEEP" -> copy(phase = Phase.SUSPENDED, micLive = false, outputDevice = null)
-            "UNPLUGGED" -> copy(phase = Phase.STOPPING, note = "数据线已断开，已停止声卡。", micLive = false, outputDevice = null)
+            "WAIT" -> interruptCalibration("连接中断，校准已停止").copy(phase = Phase.WAITING, check = Check.DETECTED, micLive = false,
+                outputDevice = null, playbackInfo = null, recordInfo = null)
+            "SLEEP" -> interruptCalibration("电脑已挂起，校准已停止").copy(phase = Phase.SUSPENDED, micLive = false, outputDevice = null,
+                playbackInfo = null, recordInfo = null)
+            "UNPLUGGED" -> interruptCalibration("已断开，校准已停止").copy(phase = Phase.STOPPING, note = "数据线已断开，已停止声卡。", micLive = false,
+                outputDevice = null, playbackInfo = null, recordInfo = null)
             else -> this
         }
     }
@@ -64,8 +129,9 @@ data class BridgeState(
     fun finished(failure: String?): BridgeState {
         val recovery = failure == "PENDING" || failure == "RESTORE" || failure == "UNCERTAIN"
         val restored = phase == Phase.RESTORING && failure == null
-        return copy(
+        return interruptCalibration("声卡已停止，校准已取消").copy(
             phase = Phase.IDLE, micLive = false, muted = false, outputDevice = null, error = failure,
+            playbackInfo = null, recordInfo = null, transportNotice = null,
             check = when {
                 recovery || (check == Check.RECOVERY && !restored) -> Check.RECOVERY
                 restored || failure != null -> Check.NONE

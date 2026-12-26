@@ -2,7 +2,6 @@ package dev.redstar.phoneasaudio
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -26,8 +25,10 @@ import kotlin.math.sqrt
 
 /** Audio stays under the app UID, subject to Android permissions and privacy controls. */
 internal class PhoneAudio(
-    context: Context, private val quality: AudioQuality, private val onPlaybackError: () -> Unit,
+    private val context: Context, private val config: AudioSessionConfig, private val onPlaybackError: () -> Unit,
 ) : Closeable {
+    private val quality = config.quality
+    private val tuning = config.tuning
     private val manager = context.getSystemService(AudioManager::class.java)
     private var output: MediaOutput? = null
     private val highest = AtomicInteger(0)
@@ -47,11 +48,12 @@ internal class PhoneAudio(
         output?.stop()
         output = null
         feedback = 'K'
-        Bridge.state.update { it.withOutputDevice(null) }
+        Bridge.state.update { it.withOutputDevice(null).withPlaybackInfo(null) }
     }
 
     private inner class MediaOutput {
-        val queue = PlaybackQueue(quality)
+        val queue = PlaybackQueue(quality, config.queueFrames)
+        private var deviceId: Int? = null
         private val worker = thread(name = "USB media output", isDaemon = true) {
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
             try {
@@ -60,13 +62,23 @@ internal class PhoneAudio(
                 var lastRestart = -10_000L
                 while (!queue.stopped && Bridge.state.value.phase == Phase.CONNECTED) {
                     try {
-                        runPlayback(queue)
-                        break
+                        val state = Bridge.state.value
+                        val request = state.calibration
+                        if (request != null && request.running && !request.local) {
+                            // The pipe reader remains live, as do USB and microphone.
+                            // Only this worker owns AudioTrack, even during calibration.
+                            AutoCalibration.run(context, state, request, queue, deviceId)
+                            queue.discardPending()
+                            deviceId = null
+                        } else {
+                            runPlayback(queue, state.tuning) { deviceId = it }
+                            if (Bridge.state.value.tuning != state.tuning) queue.discardPending()
+                        }
                     } catch (e: OutputDisconnected) {
                         val now = SystemClock.elapsedRealtime()
                         if (now - lastRestart < 3000) throw e
                         lastRestart = now
-                        if (!queue.stopped) Bridge.state.update { it.withOutputDevice(null) }
+                        if (!queue.stopped) Bridge.state.update { it.withOutputDevice(null).withPlaybackInfo(null) }
                     }
                 }
             } catch (e: Exception) {
@@ -85,32 +97,30 @@ internal class PhoneAudio(
 
     private class OutputDisconnected : IllegalStateException("Media output disconnected")
 
-    private fun runPlayback(queue: PlaybackQueue) {
-        // No preferred device: Android routes USAGE_MEDIA just like a music player.
-        // In particular, never enumerate output devices to pick the phone speaker.
-        val min = AudioTrack.getMinBufferSize(quality.sampleRate, STEREO, encoding(quality))
-        val target = quality.bufferBytes(min, stereo = true) / quality.stereoFrameBytes
-        val result = AudioTrack.Builder()
-            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-            .setAudioFormat(format(STEREO))
-            .setBufferSizeInBytes(target * quality.stereoFrameBytes)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .build()
+    private fun runPlayback(queue: PlaybackQueue, selected: AudioTuning, onDevice: (Int?) -> Unit) {
+        // Only the three Android playback fields can change while connected.
+        val config = AudioSessionConfig(quality, selected)
+        val tuning = config.tuning
+        // Display only drops on this playback track, not failed muted trials.
+        val droppedAtStart = queue.discardedFrames
+        val result = PlaybackTrack.create(config, allowFallback = true)
         // The callback is only a notification. Query the route on the owning
         // thread so a late callback from a released track cannot overwrite it.
         val routeChanged = AtomicBoolean(true)
         val listener = AudioRouting.OnRoutingChangedListener { routeChanged.set(true) }
         try {
-            check(result.state == AudioTrack.STATE_INITIALIZED && result.sampleRate == quality.sampleRate &&
-                result.audioFormat == encoding(quality))
             result.addOnRoutingChangedListener(listener, null)
-            val prime = if (Build.VERSION.SDK_INT >= 31) minOf(quality.sampleRate / 10, result.bufferSizeInFrames)
-                else result.bufferSizeInFrames
-            if (Build.VERSION.SDK_INT >= 31) result.setStartThresholdInFrames(prime)
-            val clock = PlaybackClock(quality.sampleRate)
+            // Allocation can exceed the request. Set the effective limit separately
+            // and use the OS return values, not the requested milliseconds, for UI.
+            val limit = PlaybackTrack.setLimit(result, config)
+            var prime = PlaybackTrack.prime(result, config, limit)
+            var restoreLimit = Build.VERSION.SDK_INT < 31 && prime != limit
+            fun clockFor(threshold: Int) = PlaybackClock(quality.sampleRate, quality.msForFrames(threshold),
+                tuning.feedbackPpm != 0)
+            var clock = clockFor(prime)
             var nextObservation = 0L
-            val data = ByteArray(quality.stereoBytes)
+            val data = ByteArray(config.stereoBytes)
+            val drainMs = maxOf(220, quality.msForFrames(limit) + 80).toLong()
             var writer = PlaybackWriter(quality.stereoFrameBytes, prime)
             var volume = -1
             var frames = 0L
@@ -125,12 +135,19 @@ internal class PhoneAudio(
             }
             val waitForSpace = {
                 if (SystemClock.elapsedRealtime() - lastProgress >= 1500) throw OutputDisconnected()
-                Thread.sleep(2)
+                Thread.sleep(if (tuning.lowLatency) 1L else 2L)
             }
-            val stopped = { queue.stopped || Bridge.state.value.phase != Phase.CONNECTED }
+            val stopped = {
+                val current = Bridge.state.value
+                queue.stopped || current.phase != Phase.CONNECTED || current.calibrating || current.tuning != selected
+            }
             val start = { result.play(); routeChanged.set(true) }
             while (!stopped()) {
-                val length = queue.take(data, if (writer.started) 220 else 80)
+                val length = queue.take(data, when {
+                    frames == 0L -> 1000L // no stream: offer() or stop() signals the waiting thread
+                    writer.started -> drainMs
+                    else -> tuning.prebufferMs.coerceIn(20, 80).toLong()
+                })
                 if (length < 0 || stopped()) break
                 if (length == 0) {
                     if (frames == 0L) continue
@@ -139,11 +156,13 @@ internal class PhoneAudio(
                         // rather than letting its first packet play on an empty track.
                         result.pause()
                         result.flush()
+                        prime = PlaybackTrack.prime(result, config, limit)
+                        restoreLimit = Build.VERSION.SDK_INT < 31 && prime != limit
                         writer = PlaybackWriter(quality.stereoFrameBytes, prime)
                         frames = 0L
-                        clock.reset()
+                        clock = clockFor(prime)
                         feedback = 'K'
-                        Bridge.state.update { it.withOutputDevice(null) }
+                        Bridge.state.update { it.withOutputDevice(null).withPlaybackInfo(null) }
                         continue
                     }
                     // A short notification may finish before we reach the start threshold.
@@ -170,9 +189,29 @@ internal class PhoneAudio(
                     clock.reset()
                     feedback = 'K'
                 }
+                if (writer.started && restoreLimit && result.playbackHeadPosition != 0) {
+                    result.setBufferSizeInFrames(limit)
+                    restoreLimit = false
+                    nextRouteCheck = 0L
+                }
                 if (writer.started && (rerouted || now >= nextRouteCheck)) {
-                    val label = runCatching { result.routedDevice?.let { outputLabel(it.type) } }.getOrNull()
-                    if (!stopped()) Bridge.state.update { it.withOutputDevice(label) }
+                    val route = runCatching { result.routedDevice }.getOrNull()
+                    onDevice(route?.id)
+                    val label = route?.let { outputLabel(it.type) }
+                    val current = result.bufferSizeInFrames
+                    val actualThreshold = if (Build.VERSION.SDK_INT >= 31)
+                        minOf(result.startThresholdInFrames, current) else prime
+                    if (actualThreshold != prime) {
+                        prime = actualThreshold
+                        clock = clockFor(prime)
+                        feedback = 'K'
+                    }
+                    val fast = result.performanceMode == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY
+                    val info = config.playbackInfo(actualThreshold, current, fast, result.underrunCount,
+                        queue.discardedFrames - droppedAtStart)
+                    if (!queue.stopped) Bridge.state.update {
+                        if (!it.calibrating && it.tuning == selected) it.withOutputDevice(label).withPlaybackInfo(info) else it
+                    }
                     nextRouteCheck = now + if (label == null) 500 else 5000
                 }
                 if (writer.started && now >= nextObservation) {
@@ -181,8 +220,9 @@ internal class PhoneAudio(
                     nextObservation = now + 23
                 }
                 if (now - lastReport >= 5000) {
-                    Log.i("PhoneAsAudio", "Media: rate=${quality.sampleRate}, buffer=${result.bufferSizeInFrames}, " +
-                        "underruns=${result.underrunCount}, queueDrops=${queue.discardedFrames}, " +
+                    Log.i("PhoneAsAudio", "Media: rate=${quality.sampleRate}, usage=${result.audioAttributes.usage}, " +
+                        "performance=${result.performanceMode}, prime=$prime, buffer=${result.bufferSizeInFrames}, " +
+                        "underruns=${result.underrunCount}, queueDrops=${queue.discardedFrames - droppedAtStart}, " +
                         "fillMs=${clock.meanMs}, feedback=$feedback")
                     lastReport = now
                 }
@@ -203,7 +243,7 @@ internal class PhoneAudio(
         val record = AudioRecord.Builder()
             .setAudioSource(MediaRecorder.AudioSource.MIC)
             .setAudioFormat(format(MONO))
-            .setBufferSizeInBytes(quality.bufferBytes(min, stereo = false))
+            .setBufferSizeInBytes(quality.bufferBytes(min, stereo = false, tuning = tuning))
             .build()
         val priority = Process.getThreadPriority(Process.myTid())
         try {
@@ -213,10 +253,11 @@ internal class PhoneAudio(
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO) }
             record.startRecording()
             check(record.recordingState == AudioRecord.RECORDSTATE_RECORDING)
-            Bridge.state.update { it.copy(micLive = it.mayRecord) }
+            val info = "录音缓冲 ${quality.msForFrames(record.bufferSizeInFrames)} ms"
+            Bridge.state.update { it.copy(micLive = it.mayRecord, recordInfo = if (it.mayRecord) info else null) }
             // Read a full block before committing the M header; a partial frame
             // must never eat the next heartbeat or STOP byte.
-            val frame = ByteArray(1 + quality.micBytes).apply { this[0] = 'M'.code.toByte() }
+            val frame = ByteArray(1 + config.micBytes).apply { this[0] = 'M'.code.toByte() }
             var offset = 1
             var last = SystemClock.elapsedRealtime()
             while (currentCoroutineContext().isActive && requested() && Bridge.state.value.mayRecord) {
@@ -233,14 +274,14 @@ internal class PhoneAudio(
                     currentCoroutineContext().ensureActive()
                     if (!requested() || !Bridge.state.value.mayRecord) break
                     send(frame)
-                    meter(frame, 1, quality.micBytes)
+                    meter(frame, 1, config.micBytes)
                     offset = 1
                 }
             }
         } finally {
             record.release()
             runCatching { Process.setThreadPriority(priority) }
-            Bridge.state.update { it.copy(micLive = false) }
+            Bridge.state.update { it.copy(micLive = false, recordInfo = null) }
         }
     }
 
@@ -278,7 +319,7 @@ internal class PhoneAudio(
             else -> "系统媒体设备"
         }
 
-        private fun encoding(quality: AudioQuality): Int = when {
+        internal fun encoding(quality: AudioQuality): Int = when {
             quality.bitDepth == 16 -> AudioFormat.ENCODING_PCM_16BIT
             Build.VERSION.SDK_INT < 31 -> error("Extended integer PCM requires Android 12")
             quality.bitDepth == 24 -> AudioFormat.ENCODING_PCM_24BIT_PACKED

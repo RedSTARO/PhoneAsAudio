@@ -6,9 +6,12 @@ import java.io.InputStream
 import kotlin.math.abs
 
 /** Counterpart of bridge.c. Never interpret a log line or a partial packet as PCM. */
-internal class PacketReader(input: InputStream, private val quality: AudioQuality = AudioQuality.Default) {
+internal class PacketReader(input: InputStream, private val config: AudioSessionConfig) {
+    constructor(input: InputStream, quality: AudioQuality = AudioQuality.Default) :
+        this(input, AudioSessionConfig(quality, AudioTuning.Default))
+
     private val source = DataInputStream(input.buffered())
-    private val data = ByteArray(quality.stereoBytes)
+    private val data = ByteArray(config.stereoBytes)
 
     fun read(onAudio: (ByteArray, Int) -> Unit, onEvent: (String) -> Unit): String? {
         while (true) {
@@ -19,7 +22,7 @@ internal class PacketReader(input: InputStream, private val quality: AudioQualit
             source.readFully(data, 0, size)
             when (type) {
                 'A' -> {
-                    if (size % quality.stereoFrameBytes != 0) throw IOException("Unaligned PCM")
+                    if (size % config.quality.stereoFrameBytes != 0) throw IOException("Unaligned PCM")
                     onAudio(data, size)
                 }
                 'S', 'E' -> {

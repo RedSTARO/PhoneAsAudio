@@ -54,7 +54,7 @@ static int prepare_and_start(int fd, bool capture) {
   if (!capture) {
     // ALSA rejects START on empty playback. Fill the entire prepared ring so
     // pcm_write only gains space when u_audio completes USB IN requests.
-    static const uint8_t silence[16 * MAX_MONO_BYTES] = {0};
+    static const uint8_t silence[MAX_PERIODS * MAX_MONO_BYTES] = {0};
     int n = xferi(fd, false, (void *)silence, playback_ring);
     if (n < 0) return -1;
     if (n != playback_ring) {
@@ -65,7 +65,8 @@ static int prepare_and_start(int fd, bool capture) {
   return ioctl(fd, SNDRV_PCM_IOCTL_START, NULL);
 }
 
-int pcm_open(int card, bool capture, struct audio_format fmt) {
+int pcm_open(int card, bool capture, struct audio_format *session) {
+  const struct audio_format fmt = *session;
   if (card < 0 || !valid_format(fmt)) {
     errno = EINVAL;
     return -1;
@@ -78,17 +79,23 @@ int pcm_open(int card, bool capture, struct audio_format fmt) {
   // u_audio allocates physically contiguous memory. Even a 60 KiB ring can
   // fail on a fragmented phone. Retry with fewer periods, never change format.
   int error;
-  int period = block_frames(fmt), ring = buffer_frames(fmt);
+  const int requested = capture ? fmt.capture_periods : fmt.playback_periods;
+  int period = fmt.block_frames, periods = requested;
   const char *stage = "HW_PARAMS";
-  while (hw_params(fd, capture, fmt, period, ring) < 0) {
-    if (ring / period < 8) goto fail;  // Never go below u_audio's 4 periods.
+  // Reduce whole periods (not frames): odd counts must still yield an exact
+  // multiple of the new period. Never grow the ring or go below four periods.
+  while (hw_params(fd, capture, fmt, period, period * periods) < 0) {
+    if (periods <= MIN_PERIODS) goto fail;
     if (errno == ENOMEM) {
-      ring /= 2;
-    } else if (errno == EINVAL && period * 2 * fmt.bytes * (capture ? 2 : 1) <= 4096) {
+      periods /= 2;
+      if (periods < MIN_PERIODS) periods = MIN_PERIODS;
+    } else if (errno == EINVAL && periods / 2 >= MIN_PERIODS &&
+               period * 2 * fmt.bytes * (capture ? 2 : 1) <= 4096) {
       period *= 2;
+      periods /= 2;
     } else goto fail;
   }
-  if (ring != buffer_frames(fmt)) fprintf(stderr, "ALSA: using smaller ring (%d frames)\n", ring);
+  const int ring = period * periods;
 
   struct snd_pcm_sw_params sw = {
       .period_step = 1,
@@ -102,6 +109,13 @@ int pcm_open(int card, bool capture, struct audio_format fmt) {
   stage = "prepare/start";
   if (!capture) playback_ring = ring;
   if (prepare_and_start(fd, capture) < 0) goto fail;
+  if (period != fmt.block_frames || periods != requested) {
+    const int limit = half_ring_ms(fmt.rate, ring);
+    if (session->poll_ms > limit) session->poll_ms = limit;
+    fprintf(stderr, "%s: requested period=%d x %d, poll=%d ms; using period=%d x %d "
+                    "(%d frames), poll=%d ms\n", path, fmt.block_frames, requested, fmt.poll_ms,
+                    period, periods, ring, session->poll_ms);
+  }
   return fd;
 
 fail:

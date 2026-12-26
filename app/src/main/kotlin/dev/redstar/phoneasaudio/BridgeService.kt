@@ -79,7 +79,7 @@ class BridgeService : Service() {
                 }
             }
             val failure = try {
-                RootSession(applicationContext, state.mode, state.quality).run()
+                RootSession(applicationContext, state.mode, state.quality, state.tuning).run()
             } catch (_: Exception) {
                 "UNCERTAIN"
             } finally {
@@ -147,12 +147,14 @@ class BridgeService : Service() {
         }
 
         fun stopAudio() = Bridge.state.update {
-            if (it.phase.canStop) it.copy(phase = Phase.STOPPING, micLive = false, outputDevice = null) else it
+            if (it.phase.canStop) it.interruptCalibration("声卡已停止，校准已取消").copy(
+                phase = Phase.STOPPING, micLive = false, outputDevice = null,
+                playbackInfo = null, recordInfo = null) else it
         }
 
         fun inspect(context: Context, restore: Boolean) {
             val state = Bridge.state.value
-            if (state.phase != Phase.IDLE) return
+            if (state.phase != Phase.IDLE || state.calibrating) return
             Bridge.state.value = state.copy(phase = if (restore) Phase.RESTORING else Phase.CHECKING,
                 error = null, note = null)
             // A one-shot inspection survives rotation, but never opens an audio route.

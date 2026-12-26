@@ -8,7 +8,7 @@ data class AudioQuality(val sampleRate: Int = 48_000, val bitDepth: Int = 16) {
 
     val bytesPerSample = bitDepth / 8
     val stereoFrameBytes = 2 * bytesPerSample
-    // Whole frames, not a timed sleep. 44.1 kHz uses 220 frames per block.
+    // Automatic block geometry. Sessions may specify a different whole-frame count.
     val blockFrames = sampleRate / if (sampleRate > 96_000) 400 else 200
     val micBytes = blockFrames * bytesPerSample
     val stereoBytes = blockFrames * stereoFrameBytes
@@ -19,14 +19,17 @@ data class AudioQuality(val sampleRate: Int = 48_000, val bitDepth: Int = 16) {
         return sampleRate > 96_000 || sampleRate * bytesPerSample * channels > 900_000
     }
 
+    fun framesForMs(ms: Int): Int = ((sampleRate.toLong() * ms + 999) / 1000).toInt()
+
+    fun msForFrames(frames: Int): Int = ((frames.toLong() * 1000 + sampleRate / 2) / sampleRate).toInt()
+
     // AudioRecord/Track require complete frames even if a vendor minimum isn't aligned.
-    fun bufferBytes(minimum: Int, stereo: Boolean): Int {
+    fun bufferBytes(minimum: Int, stereo: Boolean, tuning: AudioTuning = AudioTuning.Default): Int {
         require(minimum > 0)
         val frame = if (stereo) stereoFrameBytes else bytesPerSample
-        // A deep-buffer media route can consume 40 ms in a single mixer cycle.
-        // Reserve headroom on both sides of the initial 100 ms playback fill.
-        val target = sampleRate * (if (stereo) 140 else 40) / 1000
-        return maxOf(target, (minimum + frame - 1) / frame) * frame
+        val target = framesForMs(if (stereo) tuning.playbackMs else tuning.recordMs)
+        val minFrames = (minimum.toLong() + frame - 1) / frame
+        return Math.toIntExact(maxOf(target.toLong(), minFrames) * frame)
     }
 
     companion object {

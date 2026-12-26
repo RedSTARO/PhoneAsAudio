@@ -23,7 +23,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.core.content.edit
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.redstar.phoneasaudio.ui.main.MainScreen
@@ -34,13 +33,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val preferences = getSharedPreferences("usb_audio", MODE_PRIVATE)
-        val stored = AudioQuality.fromSettings(
-            preferences.getInt("sampleRate", AudioQuality.Default.sampleRate),
-            preferences.getInt("bitDepth", AudioQuality.Default.bitDepth),
-            Build.VERSION.SDK_INT,
-        )
-        Bridge.state.update { if (it.canChangeQuality) it.copy(quality = stored) else it }
+        AudioSettings.load(this)
         setContent {
             val state by Bridge.state.collectAsStateWithLifecycle()
             var confirm by rememberSaveable { mutableStateOf(false) }
@@ -58,16 +51,10 @@ class MainActivity : ComponentActivity() {
                     onMute = { Bridge.state.update { it.copy(muted = !it.muted) } },
                     onVolume = { value -> Bridge.state.update { it.copy(volume = value) } },
                     onOutput = ::showMediaOutput,
-                    onQuality = { quality ->
-                        val current = Bridge.state.value
-                        if (current.canChangeQuality && AudioQuality.supportsDepth(quality.bitDepth, Build.VERSION.SDK_INT)) {
-                            Bridge.state.update { it.withQuality(quality) }
-                            preferences.edit {
-                                putInt("sampleRate", quality.sampleRate)
-                                putInt("bitDepth", quality.bitDepth)
-                            }
-                        }
-                    },
+                    onQuality = { quality, options -> AudioSettings.manual(this, quality, options) },
+                    onCalibrate = { AutoCalibration.start(applicationContext) },
+                    onCancelCalibration = { AutoCalibration.cancel() },
+                    onUndoCalibration = { AudioSettings.undo(this) },
                     onInspect = { restore -> BridgeService.inspect(this, restore) },
                     onSettings = {
                         startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
@@ -79,7 +66,9 @@ class MainActivity : ComponentActivity() {
                         title = { Text("切换为 USB 声卡？") },
                         text = {
                             Text(
-                                "USB 音质：${state.quality.label}\n\n需要 Root 权限。文件传输、USB 调试和网络共享会暂时中断，请先结束正在进行的传输。停止后将尝试恢复原 USB 模式。" +
+                                "USB 格式：${state.quality.label}" +
+                                    (if (state.speaker) "\n起播预缓冲：${state.tuning.prebufferMs} ms" else "") +
+                                    "\n\n需要 Root 权限。文件传输、USB 调试和网络共享会暂时中断，请先结束正在进行的传输。停止后将尝试恢复原 USB 模式。" +
                                     if (state.microphone) "\n\n电脑打开录音通道时，手机会采集并发送麦克风声音。请仅连接可信电脑。" else "",
                                 modifier = Modifier.verticalScroll(rememberScrollState()),
                             )
@@ -102,6 +91,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStop() {
+        if (!isChangingConfigurations && Bridge.state.value.calibration?.local == true) AutoCalibration.cancel()
+        super.onStop()
+    }
+
     private fun showMediaOutput() {
         // Delegate selection to Android. Never change device preferences or Bluetooth state ourselves.
         if (Build.VERSION.SDK_INT >= 34 && runCatching {
@@ -113,6 +107,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun changeRoute(update: (BridgeState) -> BridgeState) = Bridge.state.update {
-        if (it.phase == Phase.IDLE) update(it).copy(error = null, note = null) else it
+        if (it.phase == Phase.IDLE && !it.calibrating) update(it).copy(error = null, note = null) else it
     }
 }

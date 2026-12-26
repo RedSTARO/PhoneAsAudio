@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
+#include "fixture.h"
 
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "%s:%d: %s\n", __func__, __LINE__, #expr); exit(1); \
@@ -21,12 +22,14 @@
 #define PORT "mock.udc0"
 #define OLD "g1/UDC"
 #define NEW "phoneasaudio/UDC"
+#define REQUESTS "phoneasaudio/functions/uac2.audio/req_number"
 #define LINK "phoneasaudio/configs/c.1/audio+g1+" PORT
 #define IDLE_LINK "phoneasaudio/configs/c.1/audio+-+" PORT
 
 static struct node { char path[160], text[256]; bool dir; } fs[64];
 static int count, mutations;
 static bool busy, fail_link;
+static enum { UNLIMITED, REJECT, CLAMP } request_limit;
 static const char *fail_read, *fail_write, *fail_access;
 
 static int lookup(const char *path) {
@@ -80,6 +83,10 @@ static ssize_t fake_write(int fd, const char *s, size_t size) {
     const char *path = fs[fd].path;
     CHECK(size && size == strlen(s) && size < sizeof(fs[fd].text));
     if (fail_write && !strcmp(path, fail_write)) { errno = EBUSY; return -1; }
+    if (!strcmp(path, REQUESTS) && atoi(s) > 8) {
+        if (request_limit == REJECT) { errno = EINVAL; return -1; }
+        if (request_limit == CLAMP) s = "8";
+    }
     if (!strcmp(path, OLD) || !strcmp(path, NEW)) {
         bool old = !strcmp(path, OLD);
         if (!strcmp(s, "\n") || !strcmp(s, "none")) {
@@ -166,9 +173,11 @@ static int fake_lstat(const char *path, struct stat *st) {
 #define symlink fake_symlink
 #define unlink fake_unlink
 #define usleep(delay) ((void)0)
+#define fprintf record_diagnostic
 #include "../../app/src/main/c/gadget.c"
+#undef fprintf
 
-static const struct audio_format default_fmt = {48000, 2};
+static struct audio_format default_fmt;
 
 static void probe(const char *error, bool known, bool pending) {
     int before = mutations;
@@ -182,6 +191,8 @@ static void probe(const char *error, bool known, bool pending) {
 static void setup(void) {
     count = mutations = 0;
     fail_link = false;
+    default_fmt = legacy_format(48000, 2);
+    request_limit = UNLIMITED;
     fail_read = fail_write = fail_access = NULL;
     add(".", NULL);
     add(UDC_DIR, NULL);
@@ -206,9 +217,10 @@ static void restored(const char *prior) {
 
 static void direction(int mode, struct audio_format fmt) {
     bool speaker = mode & 1, mic = mode & 2;
-    char rate[12], width[12];
+    char rate[12], width[12], requests[12];
     snprintf(rate, sizeof(rate), "%d", fmt.rate);
     snprintf(width, sizeof(width), "%d", fmt.bytes);
+    snprintf(requests, sizeof(requests), "%d", fmt.requests);
     CHECK(!gadget_start(speaker, mic, fmt));
     CHECK(!strcmp(value(FUNCTION "/c_chmask"), speaker ? "3" : "0"));
     CHECK(!strcmp(value(FUNCTION "/p_chmask"), mic ? "1" : "0"));
@@ -217,7 +229,7 @@ static void direction(int mode, struct audio_format fmt) {
     CHECK(!strcmp(value(FUNCTION "/c_ssize"), width));
     CHECK(!strcmp(value(FUNCTION "/p_ssize"), width));
     CHECK(!strcmp(value(FUNCTION "/c_hs_bint"), fmt.rate > 96000 ? "3" : "0"));
-    CHECK(!strcmp(value(FUNCTION "/req_number"), fmt.rate > 96000 ? "32" : "16"));
+    CHECK(!strcmp(value(REQUESTS), requests));
     CHECK(!strcmp(value(LINK), "/mock/" FUNCTION));
     CHECK(!*value(OLD) && !strcmp(value(NEW), PORT));
     CHECK(!strcmp(value(DESCRIPTION), PRODUCT) && gadget_state() == USB_READY);
@@ -235,7 +247,7 @@ static void directions(void) {
         add(FUNCTION "/req_number", "2");
         for (int bytes = 2; bytes <= 4; bytes++) {
             for (int mode = 3; mode; --mode) {
-                direction(mode, (struct audio_format){rates[i], bytes});
+                direction(mode, legacy_format(rates[i], bytes));
                 const char *serial = value(STRINGS "/serialnumber");
                 CHECK(*serial && strlen(serial) < sizeof(serials[0]));
                 if (rates[i] == 48000 && bytes == 2) CHECK(!strcmp(serial, legacy[mode]));
@@ -260,10 +272,51 @@ static void directions(void) {
     puts("PASS: read-only probe, 27 formats x 3 modes, unique serials, USB speed, bound and idle UDC restore");
 }
 
+static void requests(void) {
+    setup();
+    struct audio_format fmt = default_fmt;
+    fmt.requests = 65;
+    EXPECT_ERROR(gadget_start(true, true, fmt), "FORMAT");
+    CHECK(!mutations);
+    fmt.requests = 27;
+    CHECK(!gadget_start(true, true, fmt));
+    CHECK(strstr(diagnostic, "req_number unavailable") && strstr(diagnostic, "27"));
+    restored(PORT);
+    add(REQUESTS, "2");
+    add(FUNCTION "/c_hs_bint", "");
+    direction(3, fmt);
+    restored(PORT);
+    fmt.requests = 2;
+    direction(2, fmt);
+    restored(PORT);
+    fmt.requests = 64;
+    direction(1, fmt);
+    restored(PORT);
+    for (request_limit = REJECT; request_limit <= CLAMP; request_limit++) {
+        diagnostic[0] = 0;
+        CHECK(!gadget_start(true, false, fmt));
+        CHECK(!strcmp(value(REQUESTS), "8"));
+        CHECK(strstr(diagnostic, "req_number=64") && strstr(diagnostic, "using 8"));
+        restored(PORT);
+    }
+    request_limit = UNLIMITED;
+    fail_write = REQUESTS;
+    fmt.requests = 3;
+    CHECK(!gadget_start(true, false, fmt));
+    CHECK(strstr(diagnostic, "req_number=3") && strstr(diagnostic, "using 8"));
+    restored(PORT);
+    fail_write = NULL;
+    fail_read = REQUESTS;
+    CHECK(!gadget_start(true, false, fmt));
+    CHECK(strstr(diagnostic, "cannot verify req_number") && strstr(diagnostic, "3"));
+    restored(PORT);
+    puts("PASS: custom USB requests, missing/rejected/clamped attributes and readback diagnostics");
+}
+
 static void failures(void) {
     setup();
-    EXPECT_ERROR(gadget_start(true, true, (struct audio_format){48001, 2}), "FORMAT");
-    EXPECT_ERROR(gadget_start(true, true, (struct audio_format){48000, 5}), "FORMAT");
+    EXPECT_ERROR(gadget_start(true, true, legacy_format(48001, 2)), "FORMAT");
+    EXPECT_ERROR(gadget_start(true, true, legacy_format(48000, 5)), "FORMAT");
     CHECK(!mutations);
     fprintf(stderr, "Injecting EBUSY below: format, journal, unbind, bind and rollback\n");
     fail_write = DESCRIPTION;
@@ -273,7 +326,7 @@ static void failures(void) {
     CHECK(!gadget_restore());
 
     fail_write = FUNCTION "/p_srate";
-    EXPECT_ERROR(gadget_start(true, true, (struct audio_format){192000, 3}), "FORMAT");
+    EXPECT_ERROR(gadget_start(true, true, legacy_format(192000, 3)), "FORMAT");
     CHECK(lookup(LINK) < 0 && !strcmp(value(OLD), PORT) && !*value(NEW));
     restored(PORT);
 
@@ -336,7 +389,7 @@ static void conflicts(void) {
 
 static void interrupted(void) {
     setup();
-    CHECK(!gadget_start(true, true, (struct audio_format){44100, 3}));
+    CHECK(!gadget_start(true, true, legacy_format(44100, 3)));
     // A new probe sees no original owner: recovery must use the saved one.
     probe(NULL, true, true);
     int before = mutations;
@@ -356,6 +409,7 @@ static void interrupted(void) {
 
 int main(void) {
     directions();
+    requests();
     failures();
     conflicts();
     interrupted();

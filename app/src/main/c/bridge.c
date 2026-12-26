@@ -8,7 +8,6 @@
 #include <signal.h>
 #include <sound/asound.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/resource.h>
@@ -101,20 +100,22 @@ static int host_rate(int fd) {
 // Standard u_audio feedback control on our own temporary UAC2 card, not
 // the phone's sound card. Optional: some vendor kernels omit it. Asynchronous
 // USB OUT needs to follow the sink clock, which can drift over a long session.
-static void update_feedback(int control, int requested, int *current) {
-    if (*current == -1 || *current == requested) return;
+static bool update_feedback(int control, int requested, int *current) {
+    if (*current == requested) return true;
     struct snd_ctl_elem_value elem = {0};
     elem.id.iface = SNDRV_CTL_ELEM_IFACE_PCM;
     strcpy((char *)elem.id.name, "Capture Pitch 1000000");
     elem.value.integer.value[0] = 1000000 + requested;
     if (ioctl(control, SNDRV_CTL_IOCTL_ELEM_WRITE, &elem) < 0) {
         fprintf(stderr, "UAC2 feedback unavailable: %s\n", strerror(errno));
-        *current = -1;
-    } else *current = requested;
+        return false;
+    }
+    *current = requested;
+    return true;
 }
 
 struct mic_buffer {
-    uint8_t samples[4 * MAX_MONO_BYTES];
+    uint8_t samples[MAX_MIC_BLOCKS * MAX_MONO_BYTES];
     int frames;
     int64_t last_input;
     int64_t last_write;
@@ -133,7 +134,7 @@ struct pipe_input {
 };
 
 static bool receive(struct pipe_input *in, struct mic_buffer *m, int64_t now, struct audio_format fmt) {
-    const int block = block_frames(fmt);
+    const int block = fmt.block_frames;
     const size_t bytes = block * fmt.bytes;
     for (int i = 0; i < 32; i++) {
         size_t need = in->have ? bytes + 1 - in->have : 1;
@@ -143,12 +144,12 @@ static bool receive(struct pipe_input *in, struct mic_buffer *m, int64_t now, st
         in->have += n;
         if (in->msg[0] == 'K' || in->msg[0] == '+' || in->msg[0] == '-') {
             heartbeat = now;
-            in->trim = in->msg[0] == '+' ? 500 : in->msg[0] == '-' ? -500 : 0;
+            in->trim = in->msg[0] == '+' ? fmt.feedback_ppm : in->msg[0] == '-' ? -fmt.feedback_ppm : 0;
         } else if (in->msg[0] == 'M') {
             if (in->have < bytes + 1) continue;
             if (m->active) {
                 // Bound latency if the phone's capture clock outruns USB.
-                if (m->frames > 3 * block) consume(m, block, fmt.bytes);
+                if (m->frames > (fmt.mic_blocks - 1) * block) consume(m, block, fmt.bytes);
                 memcpy(m->samples + m->frames * fmt.bytes, in->msg + 1, bytes);
                 m->frames += block;
                 m->last_input = now;
@@ -161,7 +162,7 @@ static bool receive(struct pipe_input *in, struct mic_buffer *m, int64_t now, st
 
 static const char *stream(int card, int control, int capture, int *playback, struct audio_format fmt) {
     int64_t started = now_ms(), check = 0, detached = 0, next_ping = 0;
-    const int block = block_frames(fmt);
+    const int block = fmt.block_frames;
     const int channels = (capture >= 0 ? 2 : 0) + (*playback >= 0 ? 1 : 0);
     const bool needs_high_speed = fmt.rate > 96000 || fmt.rate * fmt.bytes * channels > 900000;
     bool connected = false;
@@ -169,6 +170,7 @@ static const char *stream(int card, int control, int capture, int *playback, str
     struct mic_buffer m = {0};
     struct pipe_input input = {0};
     int rate = 0, applied_trim = 0;
+    bool feedback = fmt.feedback_ppm != 0; // -1 ppm is itself a valid trim.
     static const uint8_t silence[MAX_MONO_BYTES];
     uint8_t samples[STEREO_BYTES];
     int pending = 0, sent_frames = 0, retries = 0;
@@ -209,11 +211,11 @@ static const char *stream(int card, int control, int capture, int *playback, str
             event("MIC_OFF");
             m = (struct mic_buffer){0};
             close(*playback); // drop any unconsumed samples before the next session
-            *playback = pcm_open(card, false, fmt);
+            *playback = pcm_open(card, false, &fmt);
             if (*playback < 0) return "PLAYBACK";
         }
         if (state == USB_READY && capture >= 0) {
-            update_feedback(control, input.trim, &applied_trim);
+            if (feedback) feedback = update_feedback(control, input.trim, &applied_trim);
             for (int i = 0; i < 8 && !quit; i++) {
                 if (!pending) pending = pcm_read(capture, samples, block, fmt);
                 if (pending < 0) return "CAPTURE";
@@ -238,7 +240,8 @@ static const char *stream(int card, int control, int capture, int *playback, str
         if (state == USB_READY && *playback >= 0 && rate) {
             // Let AudioRecord deliver complete blocks. Only fill with silence
             // while waiting for the app, not between its normal writes.
-            for (int i = 0; i < 4; i++) {
+            // At the shortest block size a single poll can span five blocks.
+            for (int i = 0; i < 8; i++) {
                 if (!m.frames && now - m.last_input < 16) break;
                 int n = pcm_write(*playback, m.frames ? m.samples : silence,
                                   m.frames ? m.frames : block, fmt);
@@ -253,7 +256,7 @@ static const char *stream(int card, int control, int capture, int *playback, str
             }
         }
         struct pollfd in = {.fd = STDIN_FILENO, .events = POLLIN};
-        int interval = pending ? 1 : (fmt.rate > 96000 ? 2 : 3);
+        int interval = pending ? 1 : fmt.poll_ms;
         if (poll(&in, 1, state == USB_READY ? interval : 60) < 0 && errno != EINTR) return "PIPE";
     }
     return NULL;
@@ -280,8 +283,8 @@ static const char *run_audio(bool speaker, bool microphone, struct audio_format 
         if (card == -1) card = find_card(&control);
         if (card == -2) break;
         if (card >= 0) {
-            if (speaker && capture < 0) capture = pcm_open(card, true, fmt);
-            if (microphone && playback < 0) playback = pcm_open(card, false, fmt);
+            if (speaker && capture < 0) capture = pcm_open(card, true, &fmt);
+            if (microphone && playback < 0) playback = pcm_open(card, false, &fmt);
             if ((!speaker || capture >= 0) && (!microphone || playback >= 0)) break;
             if (errno != ENOENT && errno != EACCES) break;
         }
@@ -298,11 +301,31 @@ static const char *run_audio(bool speaker, bool microphone, struct audio_format 
     return error;
 }
 
-static bool parse_format(const char *rate, const char *depth, struct audio_format *fmt) {
-    // Accept only the canonical numeric arguments that AudioQuality can supply.
-    if (strlen(rate) > 6 || strspn(rate, "0123456789") != strlen(rate) || rate[0] == '0') return false;
-    fmt->rate = atoi(rate);
-    fmt->bytes = !strcmp(depth, "16") ? 2 : !strcmp(depth, "24") ? 3 : !strcmp(depth, "32") ? 4 : 0;
+// No signs, spaces, leading zeroes or suffixes. Even the largest valid field
+// (192000 Hz) fits six digits, so malformed input cannot overflow the parser.
+static int decimal(const char *s) {
+    if (!s[0] || (s[0] == '0' && s[1])) return -1;
+    int value = 0;
+    for (int i = 0; s[i]; i++) {
+        if (i >= 6 || s[i] < '0' || s[i] > '9') return -1;
+        value = value * 10 + (s[i] - '0');
+    }
+    return value;
+}
+
+static bool parse_args(int argc, char **argv, struct audio_format *fmt) {
+    if (argc < 2) return false;
+    if (!strcmp(argv[1], "probe") || !strcmp(argv[1], "restore")) return argc == 2;
+    if (argc != 11 || (strcmp(argv[1], "speaker") && strcmp(argv[1], "mic") &&
+                       strcmp(argv[1], "duplex"))) return false;
+    const int bits = decimal(argv[3]);
+    if (bits != 16 && bits != 24 && bits != 32) return false;
+    *fmt = (struct audio_format){
+        .rate = decimal(argv[2]), .bytes = bits / 8, .block_frames = decimal(argv[4]),
+        .capture_periods = decimal(argv[5]), .playback_periods = decimal(argv[6]),
+        .requests = decimal(argv[7]), .poll_ms = decimal(argv[8]),
+        .mic_blocks = decimal(argv[9]), .feedback_ppm = decimal(argv[10]),
+    };
     return valid_format(*fmt);
 }
 
@@ -344,9 +367,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, stop);
     if (argc < 2 || !nonblocking(STDIN_FILENO) || !nonblocking(STDOUT_FILENO)) return 2;
     struct audio_format fmt = {0};
-    bool admin = !strcmp(argv[1], "probe") || !strcmp(argv[1], "restore");
-    bool valid = admin ? argc == 2 : argc == 4 && parse_format(argv[2], argv[3], &fmt);
-    const char *error = valid ? run(argv[1], fmt) : "FORMAT";
+    const char *error = parse_args(argc, argv, &fmt) ? run(argv[1], fmt) : "FORMAT";
     if (error) send_packet('E', error, strlen(error));
     else event("DONE");
     return error ? 1 : 0;

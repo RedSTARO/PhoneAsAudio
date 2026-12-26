@@ -136,4 +136,34 @@ class PlaybackQueueTest {
             }
         }
     }
+
+    @Test fun arbitraryPrimingStartsInsideBlockWithoutLosingFrames() {
+        val writer = PlaybackWriter(6, 221)
+        var bytes = 0
+        var starts = 0
+        writer.write(441 * 6, { offset, remaining ->
+            assertEquals(bytes, offset)
+            minOf(39 * 6, remaining).also { bytes += it }
+        }, { starts++; assertEquals(221 * 6, bytes) }, { false }, { fail() })
+        assertEquals(1, starts)
+        assertEquals(441 * 6, bytes)
+    }
+
+    @Test fun customQueueLengthAndFeedbackAreIndependent() {
+        val fifo = PlaybackQueue(AudioQuality(48_000, 24), queueFrames = 480)
+        val packet = ByteArray(240 * 6)
+        repeat(3) { fifo.offer(packet, packet.size) }
+        assertEquals(480, fifo.queuedFrames)
+        assertEquals(240L, fifo.discardedFrames)
+        val short = PlaybackClock(48_000, prebufferMs = 20)
+        val long = PlaybackClock(48_000, prebufferMs = 150)
+        val off = PlaybackClock(48_000, prebufferMs = 100, enabled = false)
+        for (clock in listOf(short, long, off)) repeat(40) { clock.observe(960, 0, 4800, 0) }
+        assertEquals('K', short.command)
+        assertEquals('+', long.command)
+        assertEquals('K', off.command)
+        assertEquals(20, off.meanMs)
+        repeat(40) { short.observe(1920, 0, 4800, 0) }
+        assertEquals('-', short.command)
+    }
 }

@@ -9,12 +9,13 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include "../../app/src/main/c/pcm.h"
+#include "fixture.h"
 
 enum { FD = 42, FRAMES = 16 };
 static uint8_t samples[FRAMES * 2 * 4];
 static struct device {
     struct audio_format fmt;
-    unsigned period, ring, no_memory;
+    unsigned period, ring, no_memory, attempts;
     bool capture, retry, short_prime;
     int result;
     enum { CLOSED, HW, SW, PREPARE, PRIME, START, RUNNING } state;
@@ -68,16 +69,21 @@ static int fake_ioctl(int fd, unsigned request, void *arg) {
     switch (request) {
     case SNDRV_PCM_IOCTL_HW_PARAMS:
         CHECK(dev.state == HW);
+        dev.attempts++;
+        CHECK(dev.ring % dev.period == 0 && dev.ring / dev.period >= 4);
         check_hw(arg);
         if (dev.no_memory) {
             dev.no_memory--;
             dev.ring /= 2;
+            dev.ring -= dev.ring % dev.period;
+            if (dev.ring < 4 * dev.period) dev.ring = 4 * dev.period;
             errno = ENOMEM;
             return -1;
         }
         if (dev.retry) {
             dev.retry = false;
             dev.period *= 2; // Retry with fewer periods, not a larger ring.
+            dev.ring -= dev.ring % dev.period;
             errno = EINVAL;
             return -1;
         }
@@ -125,7 +131,9 @@ static int fake_ioctl(int fd, unsigned request, void *arg) {
 #define open fake_open
 #define close fake_close
 #define ioctl fake_ioctl
+#define fprintf record_diagnostic
 #include "../../app/src/main/c/pcm.c"
+#undef fprintf
 
 static void io(int result, int expected) {
     dev.result = result;
@@ -138,11 +146,11 @@ static void io(int result, int expected) {
 struct geometry { int rate, block, periods; };
 
 static void exercise(struct geometry g, int bytes, bool capture) {
-    dev = (struct device){.fmt = {g.rate, bytes}, .capture = capture, .retry = g.rate == 48000,
+    dev = (struct device){.fmt = legacy_format(g.rate, bytes), .capture = capture, .retry = g.rate == 48000,
                           .period = g.block, .ring = g.block * g.periods};
-    CHECK(valid_format(dev.fmt) && block_frames(dev.fmt) == g.block);
-    CHECK(buffer_frames(dev.fmt) == g.block * g.periods);
-    CHECK(pcm_open(7, capture, dev.fmt) == FD && dev.state == RUNNING);
+    CHECK(valid_format(dev.fmt) && dev.fmt.block_frames == g.block);
+    CHECK(dev.fmt.capture_periods == g.periods && dev.fmt.playback_periods == g.periods);
+    CHECK(pcm_open(7, capture, &dev.fmt) == FD && dev.state == RUNNING);
     io(7, 7);
     io(-EAGAIN, 0);
     io(-EINTR, 0);
@@ -153,6 +161,48 @@ static void exercise(struct geometry g, int bytes, bool capture) {
     close(FD);
 }
 
+static void custom_geometry(void) {
+    struct audio_format fmt = legacy_format(48000, 3);
+    fmt.block_frames = 49;
+    fmt.capture_periods = 9;
+    fmt.playback_periods = 15;
+    fmt.poll_ms = 4;
+    for (int capture = 0; capture <= 1; capture++) {
+        const int ring = 49 * (capture ? 9 : 15);
+        dev = (struct device){.fmt = fmt, .capture = capture, .period = 49, .ring = ring};
+        CHECK(pcm_open(7, capture, &dev.fmt) == FD && dev.attempts == 1 && dev.fmt.poll_ms == 4);
+        io(-EPIPE, 0);
+        close(FD);
+
+        dev = (struct device){.fmt = fmt, .capture = capture, .period = 49, .ring = ring, .no_memory = 1};
+        CHECK(pcm_open(7, capture, &dev.fmt) == FD && dev.attempts == 2);
+        CHECK(dev.ring == (capture ? 196u : 343u) && dev.fmt.poll_ms == (capture ? 2 : 3));
+        CHECK(strstr(diagnostic, capture ? "using period=49 x 4 (196 frames), poll=2" :
+                                          "using period=49 x 7 (343 frames), poll=3"));
+        io(-EPIPE, 0);
+        close(FD);
+
+        dev = (struct device){.fmt = fmt, .capture = capture, .period = 49, .ring = ring, .retry = true};
+        CHECK(pcm_open(7, capture, &dev.fmt) == FD && dev.attempts == 2);
+        CHECK(dev.ring == (capture ? 392u : 686u) && dev.fmt.poll_ms == 4);
+        CHECK(strstr(diagnostic, capture ? "using period=98 x 4" : "using period=98 x 7"));
+        CHECK(dev.fmt.block_frames == 49); // The pipe geometry must not change.
+        io(-EPIPE, 0);
+        close(FD);
+    }
+    fmt.capture_periods = 5;
+    fmt.poll_ms = 2;
+    dev = (struct device){.fmt = fmt, .capture = true, .period = 49, .ring = 245, .no_memory = 1};
+    CHECK(pcm_open(7, true, &dev.fmt) == FD && dev.ring == 196 && dev.attempts == 2);
+    close(FD);
+    dev = (struct device){.fmt = fmt, .capture = true, .period = 49, .ring = 245, .retry = true};
+    CHECK(pcm_open(7, true, &dev.fmt) == -1 && errno == EINVAL && dev.attempts == 1);
+    dev = (struct device){.fmt = legacy_format(192000, 4), .capture = true, .period = 480,
+                          .ring = 7680, .retry = true};
+    CHECK(pcm_open(7, true, &dev.fmt) == -1 && errno == EINVAL && dev.attempts == 1);
+    puts("PASS: asymmetric periods, aligned odd-count retries, reported geometry and safe poll interval");
+}
+
 int main(void) {
     // Independent expected geometry, including 44.1 kHz rounding and the >96 kHz switch.
     static const struct geometry cases[] = {
@@ -160,10 +210,10 @@ int main(void) {
         {44100, 220, 8}, {48000, 240, 8}, {88200, 441, 8},
         {96000, 480, 8}, {176400, 441, 16}, {192000, 480, 16},
     };
-    const struct audio_format invalid[] = {{22050, 2}, {48000, 1}, {48000, 5}};
+    struct audio_format invalid[] = {legacy_format(22050, 2), legacy_format(48000, 1), legacy_format(48000, 5)};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
         CHECK(!valid_format(invalid[i]));
-        CHECK(pcm_open(7, false, invalid[i]) == -1 && errno == EINVAL);
+        CHECK(pcm_open(7, false, &invalid[i]) == -1 && errno == EINVAL);
     }
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         for (int bytes = 2; bytes <= 4; bytes++) {
@@ -172,20 +222,21 @@ int main(void) {
         }
     }
     puts("PASS: PCM 9 rates x S16_LE/S24_3LE/S32_LE x stereo/mono, periods, silence, XRUN recovery");
+    custom_geometry();
     for (int capture = 0; capture < 2; capture++) {
-        dev = (struct device){.fmt = {192000, 4}, .period = 480, .ring = 7680,
+        dev = (struct device){.fmt = legacy_format(192000, 4), .period = 480, .ring = 7680,
                               .capture = capture, .no_memory = 2};
-        CHECK(pcm_open(7, capture, dev.fmt) == FD && dev.ring == 1920);
+        CHECK(pcm_open(7, capture, &dev.fmt) == FD && dev.ring == 1920);
         io(-EPIPE, 0); // recovery must prime the negotiated ring, not the default
         io(7, 7);
         close(FD);
     }
-    dev = (struct device){.fmt = {192000, 4}, .period = 480, .ring = 7680, .no_memory = 3};
-    CHECK(pcm_open(7, false, dev.fmt) == -1 && errno == ENOMEM && dev.state == CLOSED);
+    dev = (struct device){.fmt = legacy_format(192000, 4), .period = 480, .ring = 7680, .no_memory = 3};
+    CHECK(pcm_open(7, false, &dev.fmt) == -1 && errno == ENOMEM && dev.state == CLOSED && dev.attempts == 3);
     puts("PASS: smaller contiguous DMA ring on ENOMEM, bounded retry and recovery");
     fprintf(stderr, "Injecting short PCM silence write below\n");
-    dev = (struct device){.fmt = {192000, 4}, .period = 480, .ring = 480 * 16, .short_prime = true};
-    CHECK(pcm_open(7, false, dev.fmt) == -1 && errno == EIO && dev.state == CLOSED);
+    dev = (struct device){.fmt = legacy_format(192000, 4), .period = 480, .ring = 480 * 16, .short_prime = true};
+    CHECK(pcm_open(7, false, &dev.fmt) == -1 && errno == EIO && dev.state == CLOSED);
     puts("PASS: PCM rejects invalid formats and closes after incomplete priming");
     return 0;
 }

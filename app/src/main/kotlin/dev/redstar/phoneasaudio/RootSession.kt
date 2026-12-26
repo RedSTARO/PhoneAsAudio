@@ -26,6 +26,7 @@ internal class RootSession(
     private val context: Context,
     private val mode: String,
     private val quality: AudioQuality = AudioQuality.Default,
+    private val tuning: AudioTuning = AudioTuning.Default,
 ) {
     @Volatile private var acknowledged = false
     @Volatile private var lastPacket = 0L
@@ -37,11 +38,13 @@ internal class RootSession(
         val file = File(context.applicationInfo.nativeLibraryDir, "libphoneaudio.so")
         if (!file.isFile || !file.canExecute()) return@withContext "HELPER"
         require(mode in setOf("probe", "restore", "duplex", "speaker", "mic"))
-        // The only dynamic arguments are two whitelisted integers. Recovery
-        // must remain available even if the last audio format was unsupported.
-        val operation = if (mode == "probe" || mode == "restore") mode else {
+        // Recovery is independent of all stored preferences, even if invalid.
+        val inspect = mode == "probe" || mode == "restore"
+        val config = if (inspect) AudioSessionConfig(AudioQuality.Default, AudioTuning.Default)
+            else AudioSessionConfig(quality, tuning)
+        val operation = if (inspect) mode else {
             if (!PhoneAudio.supports(quality, mode != "mic", mode != "speaker")) return@withContext "QUALITY"
-            "$mode ${quality.sampleRate} ${quality.bitDepth}"
+            "$mode ${config.helperArguments}"
         }
         val executable = file.absolutePath.replace("'", "'\\''")
         val process = try {
@@ -50,7 +53,7 @@ internal class RootSession(
             return@withContext "ROOT"
         }
         try {
-            transact(process)
+            transact(process, config)
         } finally {
             withContext(NonCancellable) {
                 // EOF also instructs the helper to stop and roll back. Never
@@ -63,8 +66,8 @@ internal class RootSession(
         }
     }
 
-    private suspend fun transact(process: Process): String? = coroutineScope {
-        val audio = PhoneAudio(context, quality) { if (!stopping) failure.compareAndSet(null, "TRACK") }
+    private suspend fun transact(process: Process, config: AudioSessionConfig): String? = coroutineScope {
+        val audio = PhoneAudio(context, config) { if (!stopping) failure.compareAndSet(null, "TRACK") }
         val pipe = process.outputStream
         fun write(packet: ByteArray) = synchronized(pipe) {
             pipe.write(packet)
@@ -98,7 +101,10 @@ internal class RootSession(
                 process.errorStream.bufferedReader().useLines { lines ->
                     lines.forEach {
                         if (it.startsWith("USB OUT:")) Log.i("PhoneAsAudio", it.take(250))
-                        else Log.w("PhoneAsAudio", it.take(250))
+                        else {
+                            Log.w("PhoneAsAudio", it.take(250))
+                            if (!stopping) Bridge.state.update { state -> state.withTransportNotice(it) }
+                        }
                     }
                 }
             }
@@ -121,7 +127,7 @@ internal class RootSession(
                 }
         }
         try {
-            val result = PacketReader(process.inputStream, quality).read(
+            val result = PacketReader(process.inputStream, config).read(
                 onAudio = { bytes, count ->
                     if (!stopping) {
                         try { audio.play(bytes, count) }
@@ -156,7 +162,8 @@ internal class RootSession(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("PhoneAsAudio", "Audio helper stopped before a final status packet", e)
             when {
                 acknowledged -> "UNCERTAIN"
                 stopping -> failure.get()

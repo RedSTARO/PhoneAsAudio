@@ -197,6 +197,24 @@ static bool optional(const char *path, const char *value) {
     return (access(path, F_OK) && errno == ENOENT) || put(path, value);
 }
 
+// Older kernels can omit, reject or clamp this USB request queue. Keep the
+// legacy fallback on rejection, but make the effective tuning observable.
+static void set_requests(int requests) {
+    const char *path = FUNCTION "/req_number";
+    char desired[12], actual[32];
+    snprintf(desired, sizeof(desired), "%d", requests);
+    if (access(path, F_OK) && errno == ENOENT) {
+        fprintf(stderr, "UAC2: req_number unavailable (requested %d)\n", requests);
+        return;
+    }
+    if (!put(path, desired) && requests > 8) (void)put(path, "8");
+    if (!get(path, actual, sizeof(actual)) || !actual[0]) {
+        fprintf(stderr, "UAC2: cannot verify req_number (requested %d)\n", requests);
+    } else if (strcmp(desired, actual)) {
+        fprintf(stderr, "UAC2: requested req_number=%d, using %s\n", requests, actual);
+    }
+}
+
 const char *gadget_start(bool speaker, bool microphone, struct audio_format fmt) {
     if (!valid_format(fmt)) return "FORMAT";
     if (!locked || (!speaker && !microphone)) return "CONFIGFS";
@@ -222,12 +240,8 @@ const char *gadget_start(bool speaker, bool microphone, struct audio_format fmt)
         !dir(CONFIG "/strings/0x409") || !put(DESCRIPTION, PRODUCT) ||
         !put(CONFIG "/MaxPower", "100")) return "CREATE";
     if (!dir(FUNCTION)) return "UAC2";
-    // DWC3 can miss isochronous OUT packets if its threaded IRQ runs late.
-    // The kernel default of two requests covers just 1 ms at bInterval=3.
-    // Queue ~16 ms of descriptors before binding, not 16 ms of PCM in userspace.
-    // This is a tuning knob: older kernels may lack it or cap the count.
-    if (!optional(FUNCTION "/req_number", fmt.rate > 96000 ? "32" : "16") &&
-        !put(FUNCTION "/req_number", "8")) fprintf(stderr, "UAC2: keeping kernel request depth\n");
+    // Queue USB descriptors before binding, not extra PCM in userspace.
+    set_requests(fmt.requests);
     // ALSA capture = USB OUT; ALSA playback = USB IN. Do not advertise mixer
     // controls: u_audio reports their values but does not apply gain to samples.
     if (!put(FUNCTION "/c_chmask", speaker ? "3" : "0") ||

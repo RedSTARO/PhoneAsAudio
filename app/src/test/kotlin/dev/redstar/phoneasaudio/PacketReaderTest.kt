@@ -34,6 +34,24 @@ class PacketReaderTest {
         assertEquals("UAC2", PacketReader(error.inputStream()).read({ _, _ -> fail() }, { fail() }))
     }
 
+    @Test fun customBlockSizeChangesBothProtocolLimits() {
+        for (block in listOf(48, 111, 377, 480)) {
+            val q = AudioQuality(48_000, 24)
+            val cfg = AudioSessionConfig(q, AudioTuning(blockFrames = block))
+            val full = ByteArray(block * 6) { (it * 11).toByte() }
+            assertEquals(block * 3, cfg.micBytes)
+            val source = packet('S', "UP".toByteArray()) + packet('A', full) + packet('S', "DONE".toByteArray())
+            var copy: ByteArray? = null
+            assertNull(PacketReader(source.inputStream(), cfg).read({ bytes, n -> copy = bytes.copyOf(n) },
+                { assertEquals("UP", it) }))
+            assertArrayEquals(full, copy)
+            assertThrows(IOException::class.java) {
+                val bad = packet('A', ByteArray(full.size + 6))
+                PacketReader(bad.inputStream(), cfg).read({ _, _ -> fail() }, { fail() })
+            }
+        }
+    }
+
     @Test fun rejectUnexpectedOrIncompleteFrames() {
         for (bad in listOf(packet('A', ByteArray(2)), packet('A', ByteArray(964)),
             packet('A', ByteArray(8)).copyOf(7), packet('X', ByteArray(4)), "su failed".toByteArray())) {
